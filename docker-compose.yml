@@ -22,10 +22,11 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # Optional one-shot equivalence check: docker compose --profile verify run --rm verify
+  # Optional one-shot equivalence check:
+  #   docker compose --profile verify run --rm verify
   verify:
     build: .
     profiles: ["verify"]
-    command: ["python3", "tests/verify_equiv.py"]
+    command: ["sh", "-c", "python3 tests/verify_equiv.py && python3 tests/verify_bridge.py"]
     environment:
       READ_LINE_ENGINE: "verilog"

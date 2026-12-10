@@ -20,6 +20,8 @@ from urllib.parse import urlparse
 
 from . import scenarios
 from .analysis import analyze
+from .bridge_protocol import BridgeProtocolError
+from .bridge_service import run_bridge_request
 from .engine import find_iverilog, simulate_request, verilog_engine
 from .protocol import ProtocolError, parse_payload
 from .webui import INDEX_HTML
@@ -93,12 +95,14 @@ class ReadLineHandler(BaseHTTPRequestHandler):
             self._send_html(200, INDEX_HTML)
             return
         if path in ("/healthz", "/health"):
+            from .bridge_engine import bridge_verilog_engine
             exe, vvp = find_iverilog()
             self._send_json(200, {
                 "status": "ok",
                 "service": "read-line-inspection",
                 "engine_pref_env": os.environ.get("READ_LINE_ENGINE", "auto"),
                 "verilog_available": bool(verilog_engine.available),
+                "bridge_verilog_available": bool(bridge_verilog_engine.available),
                 "iverilog": exe,
                 "vvp": vvp,
             })
@@ -126,7 +130,7 @@ class ReadLineHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
-        if path not in ("/read-line", "/read_line"):
+        if path not in ("/read-line", "/read_line", "/bridge-scan", "/bridge_scan"):
             self._send_json(404, {"error": {"message": f"no route for POST {path}", "status": 404}})
             return
 
@@ -150,8 +154,11 @@ class ReadLineHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            response = build_response(body)
-        except ProtocolError as exc:
+            if path in ("/bridge-scan", "/bridge_scan"):
+                response = run_bridge_request(body)
+            else:
+                response = build_response(body)
+        except (ProtocolError, BridgeProtocolError) as exc:
             self._send_json(exc.status, {"error": {"message": str(exc), "status": exc.status}})
             return
         except Exception as exc:  # pragma: no cover - defensive service boundary

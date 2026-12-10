@@ -1,23 +1,27 @@
-.PHONY: help test equiv serve compose-up compose-down verify-img clean
+.PHONY: help test equiv equiv-bridge serve compose-up compose-down verify-img clean
 
 PY ?= python3
 PORT ?= 8000
 
 help:
 	@echo "Targets:"
-	@echo "  make test        Run unit + HTTP contract tests (stdlib only)"
-	@echo "  make equiv       Verilog<->Python beat-equivalence (needs iverilog on PATH)"
-	@echo "  make serve       Run the HTTP service locally on port $(PORT)"
-	@echo "  make compose-up  Build and start via Docker Compose"
+	@echo "  make test         Run unit + HTTP contract tests (stdlib only)"
+	@echo "  make equiv        Verilog<->Python read-line beat-equivalence (needs iverilog)"
+	@echo "  make equiv-bridge Verilog<->Python bridge-scan beat-equivalence (needs iverilog)"
+	@echo "  make serve        Run the HTTP service locally on port $(PORT)"
+	@echo "  make compose-up   Build and start via Docker Compose"
 	@echo "  make compose-down Stop Compose stack"
-	@echo "  make verify-img  Run equivalence inside the Compose verify profile"
-	@echo "  make clean       Remove caches and temp simulation artifacts"
+	@echo "  make verify-img   Run equivalence inside the Compose verify profile"
+	@echo "  make clean        Remove caches and temp simulation artifacts"
 
 test:
 	$(PY) -m unittest discover -s tests -v
 
 equiv:
 	$(PY) tests/verify_equiv.py
+
+equiv-bridge:
+	$(PY) tests/verify_bridge.py
 
 serve:
 	READ_LINE_PORT=$(PORT) $(PY) app.py

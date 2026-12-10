@@ -1,13 +1,19 @@
-# 线阵读行检修台 · Read-Line Inspection Service
+# 线阵读行检修台 · Read-Line & Bridge-Scan Inspection Service
 
 线阵检修台每次试读 **8 个像素**。本仓库交付：
 
 1. **可综合、无锁存器的 Verilog 读行模块** `rtl/read_line.v`
    （单一时序 `always @(posedge clk)`，全部寄存器在复位与各分支均有赋值）；
-2. **可通过 Docker Compose 启动的检修服务**（Python 标准库实现，零第三方依赖；
-   容器内安装 Icarus Verilog，`POST /read-line` 的逐拍波形由**真实编译运行的
-   `rtl/read_line.v`** 产生；无 iverilog 时自动回退到与 RTL 逐拍等价的 Python 模型）；
-3. 独立的**时序不变量判定器**，直接回答检修员的问题：主钟在行内**停高**或
+2. **可综合、无锁存器的 Verilog 桥连检测模块** `rtl/bridge_scan.v`：跟随读行
+   模块的**实际移位上升沿**从左到右采 8 列墨迹，判定导电墨迹是否首次接通
+   两侧电极；首/末列贴两极，墨点共边才算相邻，通路可绕回先前收下的行；
+   重扫行原位再读、作废且不占行号；每片最多收下 64 行；
+   另有把两者串起来的联合顶层 `rtl/run_bridge_scan.v`；
+3. **可通过 Docker Compose 启动的检修服务**（Python 标准库实现，零第三方依赖；
+   容器内安装 Icarus Verilog，`POST /read-line` 与 `POST /bridge-scan` 的逐拍
+   波形由**真实编译运行的 RTL** 产生；无 iverilog 时自动回退到与 RTL 逐拍等价
+   的 Python 模型）；
+4. 独立的**时序不变量判定器**，直接回答检修员的问题：主钟在行内**停高**或
    **停低**时，换钟会不会**多读或少读一个像素**——结论是恰好 8 个。
 
 打开服务首页 `http://localhost:8000/` 即是中文检修控制台，可一键载入
@@ -21,9 +27,11 @@
 docker compose up --build
 # 服务监听 http://localhost:8000
 #   /                检修控制台（浏览器打开）
-#   /healthz         健康检查与 Verilog 后端状态
+#   /healthz         健康检查与 Verilog 后端状态（读行 + 桥连）
 #   /examples        内置场景清单
 #   /examples/main_stop_high   取一个可直接 POST 的请求样例
+#   POST /read-line  读行时序判定
+#   POST /bridge-scan 桥连检测（见第 3A 节）
 ```
 
 提交一次读行脉冲与同一监测时钟下采到的主、备钟电平序列（仓库自带三份
@@ -37,6 +45,18 @@ curl -s -X POST http://localhost:8000/read-line \
 ```
 
 也可以先 `GET /examples/main_stop_high` 取得与页面按钮相同的请求体。
+
+桥连检测（详见第 3A 节）：
+
+```bash
+curl -s -X POST http://localhost:8000/bridge-scan \
+  -H 'Content-Type: application/json' \
+  --data @examples/payload_bridge_two_rows.json
+```
+
+`examples/payload_bridge_two_rows.json` 两行即接通：第一行 `[1,1,0,...]` 从左极
+伸到列 1，第二行 `[0,1,1,1,1,1,1,1]` 经列 1 接上并从列 7 接到右极，返回
+`"first_bridge_row": 2`。`examples/payload_bridge_scan.json` 更大，含重扫行。
 
 `examples/payload_stop_high.json` 的最小规范形式（完整 180 拍见文件）：
 
@@ -79,10 +99,12 @@ READ_LINE_ENGINE=verilog python3 app.py  # 强制 iverilog（缺失则报错）
 运行测试与等价性核验：
 
 ```bash
-python3 -m unittest discover -s tests -v     # 19 项单元/HTTP 契约测试
+python3 -m unittest discover -s tests -v     # 读行 + 桥连单元/HTTP 契约测试
 PATH=/path/to/iverilog/bin:$PATH \
-  python3 tests/verify_equiv.py             # 133 组向量：真实 Verilog vs Python 逐拍比对
-make check                                  # 以上两者
+  python3 tests/verify_equiv.py             # 133 组向量：读行 RTL vs Python 逐拍比对
+PATH=/path/to/iverilog/bin:$PATH \
+  python3 tests/verify_bridge.py            # 126 片：桥连 RTL vs Python + 全历史连通性核对
+make test && make equiv && make equiv-bridge
 ```
 
 ---
@@ -165,6 +187,96 @@ make check                                  # 以上两者
 
 ---
 
+## 3A. `POST /bridge-scan` 接口契约（桥连检测）
+
+试印片两侧各有一条电极，检修员想在扫行时知道**第一次**接通两极的行号。
+`POST /bridge-scan` 按片提交若干次试读，返回桥连检测模块的逐拍仿真结果。
+
+### 请求体
+
+```json
+{
+  "rows": [
+    {"ink": [1, 1, 0, 0, 0, 0, 0, 0]},
+    {"ink": [0, 1, 1, 1, 1, 1, 1, 1]},
+    {"ink": [1, 1, 1, 1, 1, 1, 1, 1], "rescan": true},
+    {"ink": [1, 0, 0, 0, 0, 0, 0, 0]}
+  ],
+  "engine": "auto"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `rows` | 数组 | 每次试读一条记录；**最多收下 64 行**（`max_rows` 可调但上限 64） |
+| `rows[].ink` | `0/1[8]`、位串或整数掩码 | 本行 8 列墨点，**从左到右**；`ink[0]` 贴左极，`ink[7]` 贴右极 |
+| `rows[].rescan` | bool | `true` 表示重扫：原位再读，8 列作废，不占行号、不参与桥连 |
+| `rows[].ink_signal` | `0/1[]` | 可选；已采好的逐拍墨迹电平（长度等于该行读行拍数），优先于 `ink` 的自动铺设 |
+| `rows[].main_clk` / `backup_clk` / `read_req` | 数组 | 可选；该次试读的主/备钟与读行脉冲（缺省由服务端生成一段正常主钟读行） |
+| `max_rows` | int | 可选，本片最多收行数（默认与上限均为 64） |
+| `engine` | 字符串 | `auto`/`verilog`/`python`；`auto` 有 iverilog 时用真实 RTL 仿真 |
+
+别名：`ink` 也接受 `ink_bits`/`pixels`/`bits`/`row`/`cells`；重扫标记也接受
+`retry`/`reread`/`redo`；显式拒收 `accept:false` 等价于重扫。
+`rows` 也可直接是 8 位数组/位串/整数掩码的列表。
+
+### 响应体（节选）
+
+```json
+{
+  "ok": true,
+  "service": "bridge-scan-inspection",
+  "module": "bridge_scan",
+  "engine": "verilog-iverilog",
+  "beats": 245,
+  "rows_submitted": 4,
+  "rows_accepted": 3,
+  "first_bridge_row": 2,
+  "bridge_row": 2,
+  "overflow": 0,
+  "max_rows": 64,
+  "can_read": [1, 1, 1, 1, ...],
+  "rows": [
+    {"index": 1, "rescan": 0, "counted": 1, "rows_accepted": 1,
+     "bridge_row": 0, "can_read": 1, "beat": 61},
+    {"index": 2, "rescan": 0, "counted": 1, "rows_accepted": 2,
+     "bridge_row": 2, "can_read": 1, "beat": 122}
+  ],
+  "trace": {
+    "can_read":     [1, 1, 1, 1, ...],
+    "bridge_row":   [0, 0, 0, 0, ...],
+    "rows_accepted":[0, 0, 0, 0, ...],
+    "overflow":     [0, 0, 0, 0, ...],
+    "sample_count": [0, 0, 0, 0, ...],
+    "last_ink_mask":[0, 0, 0, 0, ...],
+    "shift_clk":    [0, 0, 0, 0, ...],
+    "line_done":    [0, 0, 0, 0, ...]
+  },
+  "counts": {"beats": 245, "rows_accepted": 3, "rescans": 1, "line_done_beats": [48, 109, 170, 231]},
+  "warnings": []
+}
+```
+
+- `first_bridge_row` 是**首次桥连行号**，收下的行从 **1** 起算，整片未接通时为 `0`；
+  一旦出现就保持到本片结束（`trace.bridge_row` 从该拍起恒为该值）。
+- `trace.can_read` 是模块仿真的**可开读**信号：复位后为 1，读行请求后为 0，
+  一行处理完的 `line_done` 拍回到 1；机台只有在 `can_read=1` 时才送下一行，
+  该拍已经能读到本行判定（`rows[].bridge_row` 即该拍的值）。
+- 重扫记录 `counted=0`，不占行号，也不改变 `rows_accepted` 与桥连结果。
+- 超过 64 行的收行请求被忽略并置 `overflow=1`（响应仍为 200）。
+
+### 桥连判定规则（与 RTL 一致）
+
+1. 首列（列 0）贴左极，末列（列 7）贴右极；任一列的墨点与同极相连即视为该列
+   接到该极。
+2. 同一行相邻列、相邻收下行同一列，**共享一条边**才算连通（对角不算）。
+3. 连通分量可以**绕回先前收下的行**，因此判定不能只看当前行：模块保存上一
+   收下行的 8 列连通关系及各分量是否触到两极，新行到达时在 8+8 个节点上合并，
+   等价于对全部历史行做连通性判定。
+4. 只有**收下**的行参与判定；重扫行即使本身横贯两极也不影响结果。
+
+---
+
 ## 4. 模块时序语义（与题面逐条对应）
 
 `rtl/read_line.v` 端口：
@@ -219,27 +331,36 @@ make check                                  # 以上两者
 ```
 .
 ├── app.py                     # 服务入口（python3 app.py）
-├── Dockerfile                 # python:3.11-slim + iverilog，构建期编译检查 RTL
+├── Dockerfile                 # python:3.11-slim + iverilog，构建期编译检查两套 RTL
 ├── docker-compose.yml         # read-line 服务（:8000）+ verify 一次性 profile
 ├── requirements.txt          # 无第三方依赖（仅说明）
 ├── .dockerignore / .gitignore
-├── Makefile                   # make test / equiv / serve / compose-up
-├── examples/                  # 可直接 curl 提交的停高/停低/正常样例 JSON
+├── Makefile                   # make test / equiv / equiv-bridge / serve / compose-up
+├── examples/                  # 可直接 curl 提交的读行与桥连样例 JSON
 ├── rtl/
-│   └── read_line.v            # ★ 交付的可综合、无锁存器读行模块
+│   ├── read_line.v            # ★ 可综合、无锁存器读行模块
+│   ├── bridge_scan.v          # ★ 可综合、无锁存器桥连检测模块
+│   └── run_bridge_scan.v      # read_line + bridge_scan 联合顶层
 ├── sim/
-│   └── tb_read_line.v        # 文件驱动测试台（+VECTORS= +OUT=，逐拍对齐记录）
+│   ├── tb_read_line.v         # 读行文件驱动测试台
+│   └── tb_bridge_scan.v       # 桥连逐拍向量测试台（+VECTORS= +TRACE= +SUMMARY=）
 ├── service/
-│   ├── server.py              # stdlib HTTP 服务与路由
-│   ├── protocol.py           # 请求解析/多别名/场景快捷方式/校验
-│   ├── engine.py             # iverilog 后端（编译一次复用）+ Python 回退
-│   ├── reference.py          # RTL 的逐拍 Python 孪生模型
-│   ├── analysis.py          # 题面不变量独立判定器
-│   ├── scenarios.py          # 典型停高/停低场景生成器
-│   └── webui.py              # 首页中文检修控制台（原生 HTML/JS）
+│   ├── server.py              # stdlib HTTP 服务与路由（/read-line、/bridge-scan）
+│   ├── protocol.py            # 读行请求解析/多别名/场景快捷方式/校验
+│   ├── engine.py              # 读行 iverilog 后端（编译一次复用）+ Python 回退
+│   ├── reference.py           # read_line 的逐拍 Python 孪生模型
+│   ├── analysis.py            # 读行不变量独立判定器
+│   ├── scenarios.py           # 典型停高/停低场景生成器
+│   ├── bridge.py              # 桥连 RTL 孪生、全历史连通性核对、逐拍向量展开
+│   ├── bridge_protocol.py     # /bridge-scan 请求解析与校验（8 列/重扫/64 行）
+│   ├── bridge_engine.py       # 桥连 iverilog 后端
+│   ├── bridge_service.py      # /bridge-scan 响应组装
+│   └── webui.py               # 首页中文检修控制台（原生 HTML/JS）
 └── tests/
-    ├── test_read_line.py      # 19 项单元 + HTTP 契约测试
-    └── verify_equiv.py        # Verilog↔Python 133 向量等价核验
+    ├── test_read_line.py      # 读行单元 + HTTP 契约测试
+    ├── test_bridge_scan.py    # 桥连连通性、协议、板级与 HTTP 契约测试
+    ├── verify_equiv.py        # 读行 Verilog↔Python 133 向量等价核验
+    └── verify_bridge.py       # 桥连 Verilog↔Python 126 片等价 + 首次桥连行核对
 ```
 
 ## 6. 综合与无锁存器说明
@@ -247,18 +368,23 @@ make check                                  # 以上两者
 - `read_line.v` 只有一个 `always @(posedge clk)` 时序块；`shift_clk`、
   `line_done` 及所有状态/计数器均为 `reg`，在同步复位分支与每个状态分支
   （含 `default`）中都被显式赋值，不会推断锁存器。
-- 未使用任何组合 `always`、`case` 全分支覆盖、无 `latch` 风险；
+- `bridge_scan.v` 同样只有一个时序块保存全部状态；唯一的组合 `always @*`
+  在块首对所有输出（`link`、`left_init`、`right_init`、`new_left`、
+  `new_right`、`new_bridge`）无条件赋值，再按分支覆盖，不会推断锁存器。
+  8 列节点的连通闭包用常量上界的三重循环（Floyd-Warshall）展开，可综合。
+- 两个模块均未使用组合反馈、无异步复位、无初始化依赖；
   可直接用 Design Compiler / Yosys / Vivado 等综合（参数
-  `PIXELS=8`、`STOP_BEATS=6`、`HIGH_BEATS=2` 可按节拍定义调整）。
-- Icarus Verilog 11/12 以 `-g2012 -Wall` 编译 RTL+TB 无警告（仅 timescale
-  提示已在 RTL 内加 `` `timescale ``）。
+  `PIXELS=8`、`STOP_BEATS=6`、`HIGH_BEATS=2`、`COLS=8`、`MAX_ROWS=64`）。
+- Icarus Verilog 11/12 以 `-g2012 -Wall` 编译 RTL+TB 无功能警告
+  （`bridge_scan.v` 仅有数组敏感列表提示，属 `always @*` 对数组的正常提示）。
 
 ## 7. 常用命令
 
 ```bash
-make test          # Python 单元/HTTP 测试
-make equiv         # Verilog 等价核验（需 PATH 中有 iverilog）
-make serve         # 本地启动服务（自动探测 iverilog）
-make compose-up    # docker compose up --build
-make verify-img    # docker compose --profile verify run --rm verify
+make test           # Python 单元/HTTP 测试（读行 + 桥连）
+make equiv          # 读行 Verilog 等价核验（需 PATH 中有 iverilog）
+make equiv-bridge   # 桥连 Verilog 等价核验 + 首次桥连行全历史核对
+make serve          # 本地启动服务（自动探测 iverilog）
+make compose-up     # docker compose up --build
+make verify-img     # docker compose --profile verify run --rm verify（两套核验）
 ```
